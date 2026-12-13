@@ -379,23 +379,34 @@ kick_start_time: 0.5
 max_power: 1.0
 #################################################################
 
-##  Controller fan - FAN1 (bottom 60 mm)
-[controller_fan vent_1]
+##  Motherboard cooling fans - FAN3 (PD13) + FAN4 (PD14), bottom 60 mm
+##  Always on at default speed (set at Klipper startup and again at PRINT_START).
+##  Change live with the Mainsail sliders or ZZ_VENTS SPEED=0.0-1.0
+##  (Old automatic version was [controller_fan vent_1/vent_2], fan_speed 0.8)
+[fan_generic ZZ_vent_M_1]
 pin: PD13
 kick_start_time: 0.5
-heater: heater_bed, extruder
-max_power: 0.9
-fan_speed: 0.8
-stepper: stepper_x, stepper_y, stepper_z
+max_power: 1.0
 
-##  Controller fan - FAN2 (bottom 60 mm)
-[controller_fan vent_2]
+[fan_generic ZZ_vent_M_2]
 pin: PD14
 kick_start_time: 0.5
-heater: heater_bed, extruder
-max_power: 0.9
-fan_speed: 0.8
-stepper: stepper_x, stepper_y, stepper_z
+max_power: 1.0
+
+[gcode_macro ZZ_VENTS]
+description: Motherboard cooling fans. Usage: ZZ_VENTS SPEED=0.0-1.0 (no SPEED = default)
+# Default speed (0.0 - 1.0)
+variable_default_speed: 0.6
+gcode:
+    {% set speed = params.SPEED|default(default_speed)|float %}
+    SET_FAN_SPEED FAN=ZZ_vent_M_1 SPEED={speed}
+    SET_FAN_SPEED FAN=ZZ_vent_M_2 SPEED={speed}
+    RESPOND TYPE=command MSG="Motherboard vents: {(speed * 100)|int}%"
+
+[delayed_gcode ZZ_VENTS_STARTUP]
+initial_duration: 2
+gcode:
+    ZZ_VENTS
 
 ##  Nevermorefilter fan - FAN4
 #################################################################
@@ -410,8 +421,45 @@ stepper: stepper_x, stepper_y, stepper_z
 [fan_generic nevermore_fans]
 pin: PD12
 kick_start_time: 0.5
-max_power: 0.95
+max_power: 1.0
 #################################################################
+
+## Bed fans - FAN0 (PA8) + FAN5 (PD15), driven together
+## Controlled by ZZ_BED_FANS macro (ABS/ASA only)
+[multi_pin bed_fan_pins]
+pins: PA8, PD15
+
+[fan_generic ZZ_bed_fans]
+pin: multi_pin:bed_fan_pins
+max_power: 1.0
+kick_start_time: 0.5
+off_below: 0.10
+
+[gcode_macro ZZ_BED_FANS]
+description: Bed fans by stage. Usage: ZZ_BED_FANS STAGE=SOAK|PRINT|OFF [SPEED=0.0-1.0 overrides]
+# Default speeds (0.0 - 1.0). A profile can override with SPEED=
+variable_soak_speed: 1.0
+variable_print_speed: 0.6
+gcode:
+    {% set stage = params.STAGE|default("OFF")|upper %}
+    {% if stage == "SOAK" %}
+        {% set speed = params.SPEED|default(soak_speed)|float %}
+    {% elif stage == "PRINT" %}
+        {% set speed = params.SPEED|default(print_speed)|float %}
+    {% else %}
+        {% set speed = 0 %}
+    {% endif %}
+    SET_FAN_SPEED FAN=ZZ_bed_fans SPEED={speed}
+    RESPOND TYPE=command MSG="Bed fans: {stage} ({(speed * 100)|int}%)"
+
+## Mainsail hook: turn bed fans off when a print is cancelled (vents stay on)
+[gcode_macro _CLIENT_VARIABLE]
+variable_user_cancel_macro: "_FANS_OFF_ON_CANCEL"
+gcode:
+
+[gcode_macro _FANS_OFF_ON_CANCEL]
+gcode:
+    ZZ_BED_FANS STAGE=OFF
 
 
 #####################################################################
@@ -947,10 +995,19 @@ gcode:
   {% set target_extruder = params.EXTRUDER|int %}
   {% set target_chamber = params.CHAMBER|default("0")|int %}
 
+  ZZ_VENTS                 # Motherboard cooling fans back to default speed (60%)
+  ZZ_BED_FANS STAGE=OFF    # Bed fans start off; ABS/ASA turn them on in SET_FILAMENT_SETTINGS
+
   # Check material type and display message
-  {% if target_extruder == 248 %}  ; ABS / high-temp material
+  {% if target_extruder == 248 %}  ; ABS Prime (Azure)
+      SET_DISPLAY_TEXT MSG="Printing ABS Prime"
+
+  {% elif target_extruder == 254 %}  ; ABS (regular)
       SET_DISPLAY_TEXT MSG="Printing ABS"
-  
+
+  {% elif target_extruder == 255 %}  ; ASA
+      SET_DISPLAY_TEXT MSG="Printing ASA"
+
   {% elif target_extruder == 245 %}  ; PETG
       SET_DISPLAY_TEXT MSG="Printing PETG"
   
@@ -1021,11 +1078,12 @@ gcode:
     M109 S0                        # turn off nozzle heater
     STATUS_OFF
     M107                           # Turns off partcooling fan
+    ZZ_BED_FANS STAGE=OFF             # Turns off bed fans
     SET_FRAME_COMP ENABLE=0
     PARK_FOR_CLEAN                 ; Park the nozzle for cleaning
 
     # Check material type and handle cooldown
-    {% if target_extruder == 248 %}  ; ABS / high-temp material
+    {% if target_extruder in [248, 254] %}  ; ABS Prime (248) / ABS regular (254)
         TEMPERATURE_WAIT SENSOR='extruder' MAXIMUM=205  ; Wait until 205C (ABS threshold)
         CLEAN_NOZZLE
         G92 E0
@@ -1033,7 +1091,7 @@ gcode:
 
         # Turn on the Nevermore and Exhaust fans
         M106 S255                                        # Turn on part cooling fan to 100%
-        SET_FAN_SPEED FAN=nevermore_fans SPEED=0.90      # Nevermore fan at 90%
+        SET_FAN_SPEED FAN=nevermore_fans SPEED=1.0       # Nevermore fan at 100%
         #SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0          # Exhaust fan at 100%
         TEMPERATURE_WAIT SENSOR='extruder' MAXIMUM=190    # Wait until extruder cools down to 120C #### exaust fan and this time here return if you have alu pipe on the back of the printer!!!!!
         SET_FAN_SPEED FAN=nevermore_fans SPEED=0         # Turn off Nevermore fan
@@ -1152,39 +1210,60 @@ gcode:
         SET_DISPLAY_TEXT MSG="PETG Settings + Z Loaded"
 
     {% elif target_extruder == 248 %}
-        # ABS: fan + Z + soak
+        # ABS Prime (Azure): fan + Z + soak
         SET_PRESSURE_ADVANCE ADVANCE=0.02
-        SET_FAN_SPEED FAN=nevermore_fans SPEED=0.95
+        SET_FAN_SPEED FAN=nevermore_fans SPEED=1.0
         SET_GCODE_OFFSET Z_ADJUST=0.06 MOVE=1
-        SET_DISPLAY_TEXT MSG="ABS Settings + Z Loaded"
+        SET_DISPLAY_TEXT MSG="ABS Prime Settings + Z Loaded"
 
-        # Fixed ABS soak: 15 min, part cooling fan at max
-        SET_DISPLAY_TEXT MSG="ABS extra soak: 15 min"
-        RESPOND TYPE=command MSG="ABS: 15-minute soak started"
+        # Fixed ABS Prime soak: 20 min, part cooling fan at max
+        SET_DISPLAY_TEXT MSG="ABS Prime extra soak: 20 min"
+        RESPOND TYPE=command MSG="ABS Prime: 20-minute soak started"
         M106 S255
-        G4 P900000
+        ZZ_BED_FANS STAGE=SOAK
+        G4 P1200000
         M106 S0
-        RESPOND TYPE=command MSG="ABS: 15-minute soak finished"
+        ZZ_BED_FANS STAGE=PRINT
+        RESPOND TYPE=command MSG="ABS Prime: 20-minute soak finished"
 
         # Sensor-based heat soak, add back only after testing it separately (dos not work for some reason 03.10.2026.)
         #HEAT_SOAK HEATER='heater_bed' TARGET={target_bed * 0.7} SOAKER='temperature_sensor edge_plate' CANCEL='CANCEL_PRINT'
-    
+
+    {% elif target_extruder == 254 %}
+        # ABS (regular): fan + Z + soak
+        SET_PRESSURE_ADVANCE ADVANCE=0.02
+        SET_FAN_SPEED FAN=nevermore_fans SPEED=1.0
+        SET_GCODE_OFFSET Z_ADJUST=0.06 MOVE=1
+        SET_DISPLAY_TEXT MSG="ABS Settings + Z Loaded"
+
+        # Fixed ABS soak: 35 min, part cooling fan + bed fans at max
+        SET_DISPLAY_TEXT MSG="ABS extra soak: 35 min"
+        RESPOND TYPE=command MSG="ABS: 35-minute soak started"
+        M106 S255
+        ZZ_BED_FANS STAGE=SOAK
+        G4 P2100000
+        M106 S0
+        ZZ_BED_FANS STAGE=PRINT SPEED=0.25    # bed fans 25% while printing
+        RESPOND TYPE=command MSG="ABS: 35-minute soak finished"
+
     {% elif target_extruder == 255 %}
         # ASA: fan + Z + extended soak
         SET_PRESSURE_ADVANCE ADVANCE=0.02
-        SET_FAN_SPEED FAN=nevermore_fans SPEED=0.99
+        SET_FAN_SPEED FAN=nevermore_fans SPEED=1.0
         SET_GCODE_OFFSET Z_ADJUST=0.06 MOVE=1
         SET_DISPLAY_TEXT MSG="ASA Settings + Z Loaded"
 
-        # Fixed ASA soak: 15 min, part cooling fan at max
+        # Fixed ASA soak: 35 min, part cooling fan at max
         # Sensor-based soak disabled (same edge_plate sensor issue as ABS)
         #HEAT_SOAK HEATER='heater_bed' TARGET={target_bed * 0.7} SOAKER='temperature_sensor edge_plate' CANCEL='CANCEL_PRINT'
-        SET_DISPLAY_TEXT MSG="ASA extra soak: 15 min"
-        RESPOND TYPE=command MSG="ASA: 15-minute soak started"
+        SET_DISPLAY_TEXT MSG="ASA extra soak: 35 min"
+        RESPOND TYPE=command MSG="ASA: 35-minute soak started"
         M106 S255
-        G4 P900000
+        ZZ_BED_FANS STAGE=SOAK
+        G4 P2100000
         M106 S0
-        RESPOND TYPE=command MSG="ASA: 15-minute soak finished"
+        ZZ_BED_FANS STAGE=PRINT
+        RESPOND TYPE=command MSG="ASA: 35-minute soak finished"
         
     {% else %}
         # Fallback: reset everything
